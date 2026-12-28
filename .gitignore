@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/raw/
+data/sample/
+data/reference/
+data/*.db
+data/*.db-*
+reports/
+audit_checkpoints/
+.claude/
+.DS_Store
+~$*
+aml-real-job*.txt

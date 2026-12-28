@@ -1,0 +1,69 @@
+#!/bin/bash
+#PBS -N aml-real
+#PBS -P personal-ananyaan
+#PBS -q normal
+#PBS -l select=1:ncpus=16:ngpus=1:mem=110gb
+#PBS -l walltime=02:00:00
+#PBS -j oe
+#PBS -o aml-real-job.txt
+
+# Starts vLLM and runs the two agents on the same GPU node.
+cd "$PBS_O_WORKDIR" || exit 1
+# Home is full, so the environment, model and caches all live in scratch.
+SCRATCH=/home/users/ntu/ananyaan/scratch
+export XDG_CACHE_HOME=$SCRATCH/cache
+export HF_HOME=$SCRATCH/hf
+export VLLM_CACHE_ROOT=$SCRATCH/cache/vllm
+# These tools ignore XDG_CACHE_HOME and would write to home.
+export TRITON_CACHE_DIR=$SCRATCH/cache/triton CUDA_CACHE_PATH=$SCRATCH/cache/nv
+export VLLM_CONFIG_ROOT=$SCRATCH/cache/vllm-config VLLM_NO_USAGE_STATS=1
+# FlashInfer compiles its token sampler with nvcc, which the GPU nodes lack. Use the built-in PyTorch one.
+export VLLM_USE_FLASHINFER_SAMPLER=0 FLASHINFER_WORKSPACE_BASE=$SCRATCH/cache
+mkdir -p "$TRITON_CACHE_DIR" "$CUDA_CACHE_PATH" "$VLLM_CONFIG_ROOT" || exit 1
+
+module load miniforge3
+eval "$(conda shell.bash hook)"
+conda activate "$SCRATCH/conda_envs/aml" || exit 1
+
+MODEL_DIR=$SCRATCH/models/Qwen3-32B-AWQ
+PORT=$((20000 + RANDOM % 10000))
+export no_proxy=localhost,127.0.0.1
+export AML_LLM_API_KEY=$(python -c "import secrets; print(secrets.token_hex(16))")
+export AML_LLM_BASE_URL=http://127.0.0.1:$PORT/v1
+export AML_INVESTIGATOR_MODEL=Qwen/Qwen3-32B-AWQ
+# Real SAML-D cases, built on the Mac. For another database and case list:
+#   qsub -v AML_DB=data/aml-v6.db,AML_CASES=data/demo_cases_v6.txt run_aspire_real.pbs
+export AML_DB=${AML_DB:-data/aml.db}
+AML_CASES=${AML_CASES:-data/demo_cases.txt}
+[ -s "$AML_DB" ] && [ -s "$AML_CASES" ] || { echo "Copy $AML_DB and $AML_CASES first"; exit 1; }
+
+# ASPIRE names the GPU by its long ID (GPU-xxxx), but vLLM needs its number.
+echo "GPU given by PBS: ${CUDA_VISIBLE_DEVICES:-not set}"
+if [[ "$CUDA_VISIBLE_DEVICES" == GPU-* ]]; then
+  GPU_NUM=$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader \
+            | awk -F', *' -v id="$CUDA_VISIBLE_DEVICES" '$2 == id {print $1}')
+  [ -n "$GPU_NUM" ] || { echo "Could not find the number of GPU $CUDA_VISIBLE_DEVICES"; exit 1; }
+  export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$GPU_NUM
+  echo "Using GPU number $GPU_NUM"
+fi
+
+# Start the model server in the background, reachable only from this node.
+VLLM_API_KEY=$AML_LLM_API_KEY vllm serve "$MODEL_DIR" \
+  --served-model-name "$AML_INVESTIGATOR_MODEL" \
+  --max-model-len 32768 --gpu-memory-utilization 0.90 \
+  --host 127.0.0.1 --port "$PORT" > vllm-real.log 2>&1 &
+VLLM_PID=$!
+trap 'kill $VLLM_PID 2>/dev/null' EXIT
+
+# Wait until the model is ready, or stop if the server has died.
+until curl -sf "http://127.0.0.1:$PORT/health" > /dev/null; do
+  kill -0 $VLLM_PID 2>/dev/null || { echo "vLLM stopped"; grep -v APIServer vllm-real.log | tail -n 40; exit 1; }
+  sleep 10
+done
+
+python -m aml check-model || exit 1
+while read -r id; do
+  python -m aml investigate --case "$id" < /dev/null
+done < "$AML_CASES"
+python -m aml kpis
+python -m aml status

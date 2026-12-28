@@ -1,0 +1,2 @@
+account,customer_type,occupation,opened_on,expected_monthly,risk_rating,notes
+EXAMPLE-1234567890,individual,student,2022-09-01,800,low,MADE-UP example row: replace with an account from your SAML-D case
